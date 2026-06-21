@@ -1,0 +1,7 @@
+datasets
+transformers
+torch
+jiwer
+librosa
+soundfile
+accelerate
