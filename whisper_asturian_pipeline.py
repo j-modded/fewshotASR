@@ -25,6 +25,7 @@ import torch
 from jiwer import wer
 from torch.utils.data import Dataset
 from transformers import (
+    EarlyStoppingCallback,
     Seq2SeqTrainer,
     Seq2SeqTrainingArguments,
     WhisperForConditionalGeneration,
@@ -37,6 +38,33 @@ from whisper_fleurs_benchmark import DEFAULT_DATA_ROOT, DEFAULT_MODEL_DIR, LANGU
 from whisper_fleurs_train import SpeechSeq2SeqCollator, WhisperTrainDataset, save_model_snapshot
 
 hf_logging.set_verbosity_error()
+
+
+class EWCSeq2SeqTrainer(Seq2SeqTrainer):
+    """Seq2SeqTrainer with EWC penalty support."""
+
+    def __init__(self, *args, fisher: Optional[Dict] = None, param_snapshot: Optional[Dict] = None, ewc_lambda: float = 0.4, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fisher = fisher
+        self.param_snapshot = param_snapshot
+        self.ewc_lambda = ewc_lambda
+
+    def compute_loss(self, model, inputs, return_outputs=False):
+        """Compute loss with optional EWC penalty."""
+        loss, outputs = super().compute_loss(model, inputs, return_outputs=True)
+
+        if self.fisher is not None and self.param_snapshot is not None:
+            # Add EWC penalty
+            ewc_penalty = torch.tensor(0.0, device=loss.device)
+            for name, param in model.named_parameters():
+                if name in self.fisher and name in self.param_snapshot:
+                    fisher_i = self.fisher[name].to(loss.device)
+                    param_snapshot_i = self.param_snapshot[name].to(loss.device)
+                    ewc_penalty += (fisher_i * (param - param_snapshot_i) ** 2).sum()
+            ewc_penalty = (self.ewc_lambda / 2.0) * ewc_penalty
+            loss = loss + ewc_penalty
+
+        return (loss, outputs) if return_outputs else loss
 
 DEFAULT_LANGUAGE = "asturian"
 DEFAULT_OUTPUT_DIR = Path("/data/joysonshrestha/whisper_asturian_pipeline_runs")
@@ -95,7 +123,8 @@ def main() -> int:
     parser.add_argument("--train-batch-size", type=int, default=1)
     parser.add_argument("--eval-batch-size", type=int, default=64)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=1)
-    parser.add_argument("--epochs", type=float, default=1.0)
+    parser.add_argument("--epochs", type=float, default=5.0)
+    parser.add_argument("--early-stopping-patience", type=int, default=2)
     parser.add_argument("--learning-rate", type=float, default=1e-5)
     parser.add_argument("--warmup-steps", type=int, default=0)
     parser.add_argument("--weight-decay", type=float, default=0.0)
@@ -104,6 +133,9 @@ def main() -> int:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--device", default="cuda:1")
     parser.add_argument("--task", default="transcribe", choices=["transcribe", "translate"])
+    parser.add_argument("--replay-buffer-path", type=Path, default=None, help="Path to replay buffer indices (for ER experiments)")
+    parser.add_argument("--ewc-fisher-path", type=Path, default=None, help="Path to EWC Fisher checkpoint (for EWC experiments)")
+    parser.add_argument("--ewc-lambda", type=float, default=0.4, help="EWC regularization strength")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--output-json", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=42)
@@ -128,12 +160,41 @@ def main() -> int:
     if not test_rows:
         raise SystemExit(f"No test examples found for {args.language} in split {args.test_split}")
 
+    # Load replay buffer if provided (Experience Replay)
+    replay_rows = []
+    if args.replay_buffer_path is not None and args.replay_buffer_path.exists():
+        import json as json_lib
+        buffer_info = json_lib.loads(args.replay_buffer_path.read_text(encoding="utf-8"))
+        sample_ids = buffer_info.get("sample_indices", [])
+        # Find matching rows by ID
+        all_english_rows = prepare_dataset(args.data_root / "english", args.train_split, None)
+        replay_rows = [row for row in all_english_rows if row["id"] in sample_ids]
+        train_rows = train_rows + replay_rows
+        print(f"Loaded {len(replay_rows)} replay samples; training on {len(train_rows)} total examples")
+
     processor = WhisperProcessor.from_pretrained(str(args.model_dir))
     model = WhisperForConditionalGeneration.from_pretrained(str(args.model_dir))
     model.to(device)
     model.config.use_cache = False
     model.config.forced_decoder_ids = None
     model.config.suppress_tokens = []
+
+    # Load Fisher Information Matrix if provided (EWC)
+    fisher = None
+    param_snapshot = None
+    if args.ewc_fisher_path is not None and args.ewc_fisher_path.exists():
+        import json as json_lib
+        fisher_file = args.ewc_fisher_path / "fisher_checkpoint.json"
+        if fisher_file.exists():
+            with open(fisher_file, "r") as f:
+                checkpoint = json_lib.load(f)
+            fisher = {}
+            for name, fisher_list in checkpoint["fisher"].items():
+                fisher[name] = torch.tensor(fisher_list, device=device, dtype=torch.float32)
+            # Also save current parameter snapshot as reference
+            param_snapshot = {name: param.data.clone().detach() for name, param in model.named_parameters()}
+            print(f"Loaded Fisher checkpoint from {fisher_file}")
+            print(f"EWC lambda: {args.ewc_lambda}")
 
     train_dataset = WhisperTrainDataset(train_rows)
     validation_dataset = WhisperTrainDataset(validation_rows)
@@ -169,14 +230,23 @@ def main() -> int:
         seed=args.seed,
     )
 
-    trainer = Seq2SeqTrainer(
-        model=model,
-        args=training_args,
-        train_dataset=train_dataset,
-        eval_dataset=validation_dataset,
-        data_collator=collator,
-        compute_metrics=build_compute_metrics(processor),
-    )
+    # Use EWCSeq2SeqTrainer if Fisher is loaded, otherwise use standard trainer
+    trainer_class = EWCSeq2SeqTrainer if fisher is not None else Seq2SeqTrainer
+    trainer_kwargs = {
+        "model": model,
+        "args": training_args,
+        "train_dataset": train_dataset,
+        "eval_dataset": validation_dataset,
+        "data_collator": collator,
+        "compute_metrics": build_compute_metrics(processor),
+        "callbacks": [EarlyStoppingCallback(early_stopping_patience=args.early_stopping_patience, early_stopping_threshold=0.0)],
+    }
+    if fisher is not None:
+        trainer_kwargs["fisher"] = fisher
+        trainer_kwargs["param_snapshot"] = param_snapshot
+        trainer_kwargs["ewc_lambda"] = args.ewc_lambda
+
+    trainer = trainer_class(**trainer_kwargs)
 
     train_result = trainer.train()
     trainer.save_model(str(args.output_dir / "best_model"))
