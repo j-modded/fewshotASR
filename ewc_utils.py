@@ -95,7 +95,7 @@ def save_fisher_checkpoint(
         model: Model to snapshot
         output_path: Where to save checkpoint
     """
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.mkdir(parents=True, exist_ok=True)
 
     # Save Fisher as nested dict with parameter names
     fisher_dict = {name: fisher_val.cpu().numpy().tolist() for name, fisher_val in fisher.items()}

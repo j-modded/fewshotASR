@@ -148,6 +148,8 @@ def run_english_t1(experiments_root: Path, data_root: Path, model_dir: Path, dev
             str(model_dir),
             "--data-root",
             str(data_root),
+            "--max-train-examples",
+            "1000",
             "--device",
             device,
             "--train-batch-size",
@@ -165,15 +167,24 @@ def run_english_t1(experiments_root: Path, data_root: Path, model_dir: Path, dev
             "--output-json",
             str(exp_dir / "result.json"),
         ]
+        # Extract JSON from stdout (skip any non-JSON output before it)
 
         result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        
-        # Extract JSON from stdout (skip any non-JSON output before it)
-        stdout_text = result.stdout.strip()
-        json_start = stdout_text.find('{')
-        if json_start == -1:
-            raise ValueError(f"No JSON found in stdout. Output: {stdout_text[:200]}")
-        result_data = json.loads(stdout_text[json_start:])
+      
+
+        result_json = exp_dir / "result.json"
+
+        if not result_json.exists():
+            raise FileNotFoundError(
+                f"Expected result file not found: {result_json}"
+            )
+
+        result_data = json.loads(
+            result_json.read_text(
+                encoding="utf-8"
+            )
+        )
+
 
         # Save best model to english_t1/best_model
         best_model_src = training_output / "best_model"
@@ -281,14 +292,22 @@ def run_ft_experiment(
             str(exp_dir / "result.json"),
         ]
 
+        # Extract JSON from stdout (skip any non-JSON output before it)
         result = subprocess.run(cmd, capture_output=True, text=True, check=True)
         
-        # Extract JSON from stdout (skip any non-JSON output before it)
-        stdout_text = result.stdout.strip()
-        json_start = stdout_text.find('{')
-        if json_start == -1:
-            raise ValueError(f"No JSON found in stdout. Output: {stdout_text[:200]}")
-        result_data = json.loads(stdout_text[json_start:])
+        result_json = exp_dir / "result.json"
+
+        if not result_json.exists():
+            raise FileNotFoundError(
+                f"Expected result file not found: {result_json}"
+            )
+
+        result_data = json.loads(
+            result_json.read_text(
+                encoding="utf-8"
+            )
+        )
+
 
         # Save best model
         best_model_src = training_output / "best_model"
@@ -410,14 +429,22 @@ def run_er_experiment(
             str(exp_dir / "result.json"),
         ]
 
+        # Extract JSON from stdout (skip any non-JSON output before it)
         result = subprocess.run(cmd, capture_output=True, text=True, check=True)
         
-        # Extract JSON from stdout (skip any non-JSON output before it)
-        stdout_text = result.stdout.strip()
-        json_start = stdout_text.find('{')
-        if json_start == -1:
-            raise ValueError(f"No JSON found in stdout. Output: {stdout_text[:200]}")
-        result_data = json.loads(stdout_text[json_start:])
+        
+        result_json = exp_dir / "result.json"
+
+        if not result_json.exists():
+            raise FileNotFoundError(
+                f"Expected result file not found: {result_json}"
+            )
+
+        result_data = json.loads(
+            result_json.read_text(
+                encoding="utf-8"
+            )
+        )
 
         # Save best model
         best_model_src = training_output / "best_model"
@@ -539,14 +566,29 @@ def run_ewc_experiment(
             str(exp_dir / "result.json"),
         ]
 
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        
         # Extract JSON from stdout (skip any non-JSON output before it)
-        stdout_text = result.stdout.strip()
-        json_start = stdout_text.find('{')
-        if json_start == -1:
-            raise ValueError(f"No JSON found in stdout. Output: {stdout_text[:200]}")
-        result_data = json.loads(stdout_text[json_start:])
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        
+        if result.returncode != 0:
+            logger.error("STDOUT:\n%s", result.stdout)
+            logger.error("STDERR:\n%s", result.stderr)
+            raise RuntimeError(
+                f"EWC subprocess failed ({result.returncode})"
+            )
+
+
+        result_json = exp_dir / "result.json"
+
+        if not result_json.exists():
+            raise FileNotFoundError(
+                f"Expected result file not found: {result_json}"
+            )
+
+        result_data = json.loads(
+            result_json.read_text(
+                encoding="utf-8"
+            )
+        )
 
         # Save best model
         best_model_src = training_output / "best_model"
